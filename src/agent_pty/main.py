@@ -26,8 +26,10 @@ from .session import (
     pid_alive,
     prune_artifacts,
     sock_path,
+    ssh_config,
     state_path,
     strip_ansi,
+    transcript_path,
 )
 
 CONTEXT = {"help_option_names": ["-h", "--help"]}
@@ -86,6 +88,15 @@ def _session_id(name: str | None, user: str | None, host: str) -> str:
     return f"{base}-{uuid.uuid4().hex[:6]}"
 
 
+def _needs_password(host: str, key_file: str | None, password: str | None, agent: bool) -> bool:
+    """Whether connect must ask for a password instead of using a key or agent."""
+    if password or key_file:
+        return False
+    if agent and os.environ.get("SSH_AUTH_SOCK"):
+        return False
+    return not ssh_config(host).get("identityfile")
+
+
 def _rpc_or_fail(state: dict, op: str, wait: float | None = 15, **args) -> dict:
     response = _rpc(Path(state["socket"]), op, wait, **args)
     if not response.get("ok"):
@@ -134,6 +145,9 @@ def cli() -> None:
 @click.option("--ttl", default=30, show_default=True, type=int, help="Idle timeout in minutes.")
 @click.option("-n", "--name", default=None, help="Friendly session name.")
 @click.option("--insecure", is_flag=True, help="Do not verify or record host keys.")
+@click.option(
+    "--strict-host-keys", is_flag=True, help="Reject unknown host keys instead of trusting them on first use."
+)
 @click.option("--agent/--no-agent", default=True, show_default=True, help="Use ssh-agent keys.")
 @click.option("--connect-timeout", default=20, show_default=True, type=int, help="SSH connect timeout in seconds.")
 @click.option(
@@ -150,7 +164,11 @@ def cli() -> None:
 )
 @click.option("--forward-agent", is_flag=True, help="Forward the local ssh-agent to the remote side.")
 @click.option(
-    "--reconnect", default=0, show_default=True, type=int, help="Reconnect attempts after a dropped connection."
+    "--reconnect",
+    default=0,
+    show_default=True,
+    type=click.IntRange(min=-1),
+    help="Reconnect attempts after a dropped connection, -1 for unlimited.",
 )
 def connect(
     host: str,
@@ -161,6 +179,7 @@ def connect(
     ttl: int,
     name: str | None,
     insecure: bool,
+    strict_host_keys: bool,
     agent: bool,
     connect_timeout: int,
     keepalive: int,
@@ -174,7 +193,9 @@ def connect(
     HOST is resolved through ~/.ssh/config when it has an entry, so aliases,
     IdentityFile, User and Port work without extra flags.
     """
-    if not password and not key_file:
+    if insecure and strict_host_keys:
+        raise click.ClickException("--strict-host-keys and --insecure are mutually exclusive")
+    if _needs_password(host, key_file, password, agent):
         if not sys.stdin.isatty():
             raise click.ClickException("provide --password or --key-file")
         password = click.prompt("SSH password", hide_input=True)
@@ -192,6 +213,7 @@ def connect(
         "password": password,
         "key_file": str(Path(key_file).expanduser()) if key_file else None,
         "insecure": insecure,
+        "strict_host_keys": strict_host_keys,
         "agent": agent,
         "connect_timeout": connect_timeout,
         "keepalive": keepalive,
@@ -236,7 +258,13 @@ def connect(
     detail = ""
     with contextlib.suppress(OSError):
         detail = log_path(session_id).read_text(encoding="utf-8")[-800:]
-    for leftover in (config_path, sock_path(session_id), state_path(session_id), log_path(session_id)):
+    for leftover in (
+        config_path,
+        sock_path(session_id),
+        state_path(session_id),
+        log_path(session_id),
+        transcript_path(session_id),
+    ):
         leftover.unlink(missing_ok=True)
     raise click.ClickException(f"could not start session\n{detail}".strip())
 
@@ -302,6 +330,8 @@ def exec_cmd(name: str | None, timeout: float, command: tuple[str, ...]) -> None
     output = result.get("output") or ""
     if output:
         click.echo(output, nl=not output.endswith("\n"))
+    if result.get("truncated"):
+        click.echo("agent-pty: output truncated", err=True)
     if not result.get("ok"):
         if result.get("timed_out") or result.get("interrupted"):
             click.echo(f"agent-pty: {result.get('error', 'interrupted')}", err=True)

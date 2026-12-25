@@ -10,9 +10,10 @@ import pytest
 from click.testing import CliRunner
 
 from agent_pty import session as session_module
-from agent_pty.main import _resolve, _session_id, cli
+from agent_pty.main import _needs_password, _resolve, _session_id, cli
 from agent_pty.session import (
     clean_output,
+    expand_proxy_command,
     filter_state,
     parse_cwd,
     parse_dynamic,
@@ -23,6 +24,7 @@ from agent_pty.session import (
     parse_state,
     prune_artifacts,
     pty_payload,
+    restore_command,
     strip_ansi,
 )
 
@@ -56,7 +58,21 @@ def test_help_lists_every_command():
 @pytest.mark.parametrize(
     ("command", "flags"),
     [
-        ("connect", ["HOST", "--port", "--user", "--key-file", "--password", "--ttl", "--name", "--insecure"]),
+        (
+            "connect",
+            [
+                "HOST",
+                "--port",
+                "--user",
+                "--key-file",
+                "--password",
+                "--ttl",
+                "--name",
+                "--insecure",
+                "--strict-host-keys",
+                "--reconnect",
+            ],
+        ),
         ("sessions", ["--json"]),
         ("exec", ["--session", "--timeout", "COMMAND"]),
         ("shell", ["--session"]),
@@ -100,16 +116,33 @@ def test_parse_state_decodes_the_snapshot():
 
 
 def test_filter_state_drops_connection_scoped_variables():
-    text = 'HOME=/x\nSSH_AUTH_SOCK=/tmp/old\ndeclare -x SSH_TTY=/dev/pts/1\nalias ll="ls -l"\n'
-    assert filter_state(text) == 'HOME=/x\nalias ll="ls -l"\n'
+    text = (
+        "HOME=/x\nSSH_AUTH_SOCK=/tmp/old\ndeclare -x SSH_TTY=/dev/pts/1\n"
+        "export SSH_CLIENT='1 2 3'\nssh_other=kept\nalias ll=\"ls -l\"\n"
+    )
+    assert filter_state(text) == 'HOME=/x\nssh_other=kept\nalias ll="ls -l"\n'
 
 
 def test_pty_payload_adds_state_markers_only_when_asked():
     plain = pty_payload("pwd", "abc12345")
     assert "APTYabc12345S" not in plain
-    wrapped = pty_payload("pwd", "abc12345", "typeset -gx")
+    wrapped = pty_payload("pwd", "abc12345", "typeset -gpx")
     assert "APTYabc12345S" in wrapped and "APTYabc12345s" in wrapped
-    assert "typeset -gx | base64" in wrapped
+    assert "typeset -gpx | base64" in wrapped
+
+
+def test_state_commands_keep_export_attributes():
+    assert "typeset -gpx" in session_module.STATE_COMMANDS["zsh"]
+    assert "declare -px" in session_module.STATE_COMMANDS["bash"]
+
+
+def test_restore_command_disables_aliases_while_sourcing():
+    path = "/home/u/.agent-pty-restore-x.sh"
+    assert restore_command("zsh", path) == (f"unsetopt aliases; . {path}; setopt aliases; rm -f {path}\n")
+    assert restore_command("bash", path) == (
+        f"shopt -u expand_aliases; . {path}; shopt -s expand_aliases; rm -f {path}\n"
+    )
+    assert restore_command(None, path) == f". {path}; rm -f {path}\n"
 
 
 def test_parse_cwd_reads_the_directory_marker():
@@ -165,6 +198,51 @@ def test_strip_ansi_removes_escapes_and_control_bytes():
 
 def test_strip_ansi_removes_exec_markers():
     assert strip_ansi("a\x1eAPTYdeadbeefB\x1eb\x1eAPTYdeadbeefE0\x1ec") == "abc"
+
+
+def test_strip_ansi_removes_cwd_and_state_markers():
+    raw = (
+        "out\x1eAPTYdeadbeefE0\x1e"
+        "\x1eAPTYdeadbeefC/srv/app\x1e"
+        "\x1eAPTYdeadbeefS\x1e" + "YWJj" * 50 + "\x1eAPTYdeadbeefs\x1e"
+        "tail"
+    )
+    assert strip_ansi(raw) == "outtail"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("nc %h %p", "nc example.com 2222"),
+        ("ssh -l %r %h -p %p", "ssh -l deploy example.com -p 2222"),
+        ("echo 100%%", "echo 100%"),
+        ("keep %n", "keep %n"),
+    ],
+)
+def test_expand_proxy_command(command, expected):
+    assert expand_proxy_command(command, "example.com", 2222, "deploy") == expected
+
+
+@pytest.mark.parametrize(
+    ("key_file", "password", "agent", "agent_sock", "config", "expected"),
+    [
+        (None, "pw", True, None, {}, False),
+        ("/tmp/key", None, True, None, {}, False),
+        (None, None, True, "/tmp/agent.sock", {}, False),
+        (None, None, True, None, {"identityfile": ["/tmp/key"]}, False),
+        (None, None, False, "/tmp/agent.sock", {}, True),
+        (None, None, True, None, {}, True),
+    ],
+)
+def test_needs_password_uses_key_agent_and_ssh_config(
+    monkeypatch, key_file, password, agent, agent_sock, config, expected
+):
+    if agent_sock:
+        monkeypatch.setenv("SSH_AUTH_SOCK", agent_sock)
+    else:
+        monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.setattr(sys.modules["agent_pty.main"], "ssh_config", lambda host: config)
+    assert _needs_password("web", key_file, password, agent) is expected
 
 
 @pytest.mark.parametrize(

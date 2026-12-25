@@ -20,12 +20,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import paramiko
+from paramiko.proxy import ProxyCommand
 
 HOME = Path(os.environ.get("AGENT_PTY_HOME", str(Path.home() / ".agent-pty")))
 SESSIONS_DIR = HOME / "sessions"
 AUDIT_LOG = HOME / "audit.jsonl"
 KNOWN_HOSTS = HOME / "known_hosts"
 BUFFER_LIMIT = 1_048_576
+EXEC_CAPTURE_LIMIT = 4 * 1_048_576
+EXEC_CAPTURE_HEAD = 1_048_576
+_EXEC_TRUNCATED_NOTE = b"\n... [agent-pty output truncated] ...\n"
 _audit_lock = threading.Lock()
 
 _MARK_B = "\x1eAPTY{n}B\x1e"
@@ -137,7 +141,7 @@ def ssh_config(host: str) -> dict:
 
 
 STATE_COMMANDS = {
-    "zsh": "{ typeset -gx; alias -L; functions; } 2>/dev/null",
+    "zsh": "{ typeset -gpx; alias -L; functions; } 2>/dev/null",
     "bash": "{ declare -px; alias -p; declare -f; } 2>/dev/null",
 }
 
@@ -200,9 +204,19 @@ def parse_state(buf: str, nonce: str) -> str | None:
 
 
 _STATE_DROP = re.compile(
-    r"^(?:declare -[A-Za-z]*x[A-Za-z]* |typeset -[A-Za-z]*x[A-Za-z]* )?"
+    r"^(?:(?:declare|typeset) -[A-Za-z]*x[A-Za-z]* |export )?"
     r"(?:SSH_AUTH_SOCK|SSH_CONNECTION|SSH_CLIENT|SSH_TTY|SSH_AGENT_PID)="
 )
+
+
+def restore_command(shell: str | None, path: str) -> str:
+    """Source the state file with alias expansion off, so aliases cannot mangle functions."""
+    quoted = shlex.quote(path)
+    if shell == "zsh":
+        return f"unsetopt aliases; . {quoted}; setopt aliases; rm -f {quoted}\n"
+    if shell == "bash":
+        return f"shopt -u expand_aliases; . {quoted}; shopt -s expand_aliases; rm -f {quoted}\n"
+    return f". {quoted}; rm -f {quoted}\n"
 
 
 def filter_state(text: str) -> str:
@@ -238,11 +252,23 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 _MARK_TEXT = re.compile(r"\\036APTY[0-9a-f]{8}(?:B|Z|E[0-9]*)\\036|APTY[0-9a-f]{8}(?:B|Z|E[0-9]*)")
+_RAW_STATE = re.compile(r"\x1eAPTY[0-9a-f]{8}S\x1e.*?\x1eAPTY[0-9a-f]{8}s\x1e", re.S)
+_RAW_MARK = re.compile(r"\x1eAPTY[0-9a-f]{8}(?:B|Z|E\d*|C[^\x1e]*|S|s)\x1e")
 
 
 def strip_ansi(text: str) -> str:
     """Drop terminal escapes, control bytes and agent-pty framing markers."""
+    text = _RAW_MARK.sub("", _RAW_STATE.sub("", text))
     return _MARK_TEXT.sub("", _CONTROL.sub("", _ANSI.sub("", text)))
+
+
+_PROXY_TOKEN = re.compile(r"%(.)")
+
+
+def expand_proxy_command(command: str, host: str, port: int, user: str | None) -> str:
+    """Fill ssh ProxyCommand %h, %p, %r and %% tokens."""
+    tokens = {"h": host, "p": str(port), "r": user or "", "%": "%"}
+    return os.path.expanduser(_PROXY_TOKEN.sub(lambda m: tokens.get(m.group(1), m.group(0)), command))
 
 
 # ── forwarding spec ──────────────────────────────────────────────
@@ -483,6 +509,7 @@ class SessionServer:
         self.jump: list[str] = list(config.get("jump") or [])
         self.jump_passwords: list[str] = list(config.get("jump_passwords") or [])
         self.reconnect_attempts: int = int(config.get("reconnect") or 0)
+        self.strict_host_keys: bool = bool(config.get("strict_host_keys"))
         self.ttl_seconds: int = int(config["ttl"]) * 60
         self._target_host: str = self.host
         self._connected = False
@@ -491,6 +518,7 @@ class SessionServer:
         self._shell: str | None = None
         self._shell_state: str = ""
         self._jump_clients: list[paramiko.SSHClient] = []
+        self._proxy: ProxyCommand | None = None
         self.started_at = datetime.now(UTC)
 
         self._cond = threading.Condition()
@@ -506,12 +534,16 @@ class SessionServer:
         self._interrupt = threading.Event()
         self._forwards: list[dict] = []
         self._forward_seq = 0
+        self._exec_capture: bytearray | None = None
+        self._exec_capture_truncated = False
 
     # -- lifecycle
     def start(self) -> None:
         ensure_dirs()
         self._resolve_target()
         self._connect()
+        with self._cond:
+            self._connected = True
         self._write_state()
         audit(self.id, "connect", host=self.host, user=self.user, port=self.port, name=self.name)
         threading.Thread(target=self._reader, name="pty-reader", daemon=True).start()
@@ -526,6 +558,8 @@ class SessionServer:
             keys = settings.get("identityfile") or []
             if keys:
                 self.key_file = os.path.expanduser(keys[0])
+        if not self.insecure and str(settings.get("stricthostkeychecking") or "").lower() in ("yes", "true"):
+            self.strict_host_keys = True
 
     def _jump_specs(self) -> list[str]:
         if self.jump:
@@ -585,6 +619,12 @@ class SessionServer:
                 "direct-tcpip", (next_host, next_port), ("127.0.0.1", 0), timeout=self.connect_timeout
             )
 
+        proxy_sock = sock
+        if proxy_sock is None:
+            proxy = str(ssh_config(self.host).get("proxycommand") or "")
+            if proxy and proxy.lower() != "none":
+                self._proxy = ProxyCommand(expand_proxy_command(proxy, self._target_host, self.port, self.user))
+                proxy_sock = self._proxy
         client = self._build_client()
         client.connect(
             hostname=self._target_host,
@@ -592,7 +632,7 @@ class SessionServer:
             username=self.user,
             password=self.password,
             key_filename=self.key_file,
-            sock=sock,
+            sock=proxy_sock,
             timeout=self.connect_timeout,
             allow_agent=self.agent,
             look_for_keys=False,
@@ -626,8 +666,6 @@ class SessionServer:
         if self._transcript is None:
             self._transcript = transcript_path(self.id).open("ab")  # noqa: SIM115 - lives with the daemon
             os.chmod(transcript_path(self.id), 0o600)
-        with self._cond:
-            self._connected = True
 
     def _detect_shell(self, transport: paramiko.Transport) -> str | None:
         """Name of the login shell, when it is one whose state can be replayed."""
@@ -694,7 +732,7 @@ class SessionServer:
             self._close_forward(entry)
         self._forwards.clear()
         for forward_id, direction, spec in previous:
-            result = self.add_forward(direction, spec, forward_id=forward_id)
+            result = self.add_forward(direction, spec, forward_id=forward_id, restoring=True)
             if not result.get("ok"):
                 audit(self.id, "restore_forward_failed", direction=direction, spec=spec, error=result.get("error"))
 
@@ -711,7 +749,7 @@ class SessionServer:
             sftp.chmod(path, 0o600)
         finally:
             sftp.close()
-        self._chan.sendall(f". {shlex.quote(path)}; rm -f {shlex.quote(path)}\n")
+        self._chan.sendall(restore_command(self._shell, path))
         audit(self.id, "restore_state", bytes=len(self._shell_state))
 
     def _on_disconnect(self) -> None:
@@ -723,6 +761,7 @@ class SessionServer:
             start_loop = bool(self.reconnect_attempts) and not self._reconnecting
             if start_loop:
                 self._reconnecting = True
+        self._drop_connection()
         audit(self.id, "disconnect")
         if not self.reconnect_attempts:
             self.shutdown()
@@ -732,7 +771,9 @@ class SessionServer:
 
     def _reconnect_loop(self) -> None:
         delay = 1.0
-        for attempt in range(1, self.reconnect_attempts + 1):
+        attempt = 0
+        while not self._stop.is_set() and (self.reconnect_attempts < 0 or attempt < self.reconnect_attempts):
+            attempt += 1
             if self._stop.wait(delay):
                 break
             self._touch()
@@ -740,20 +781,31 @@ class SessionServer:
                 self._connect()
             except Exception as exc:  # noqa: BLE001 - any connect failure retries
                 audit(self.id, "reconnect_failed", attempt=attempt, error=str(exc))
+                self._drop_connection()
                 delay = min(delay * 2, 30)
                 continue
             audit(self.id, "reconnect", attempt=attempt)
-            with self._cond:
-                self._reconnecting = False
             try:
                 self._restore()
             except Exception as exc:  # noqa: BLE001 - a failed restore must not stop the session
                 audit(self.id, "restore_failed", error=str(exc))
+            with self._cond:
+                self._connected = True
+                self._reconnecting = False
             threading.Thread(target=self._reader, name="pty-reader", daemon=True).start()
             return
         with self._cond:
             self._reconnecting = False
         self.shutdown()
+
+    def _drop_connection(self) -> None:
+        for closer in (self._client, *self._jump_clients, self._proxy):
+            if closer is not None:
+                with contextlib.suppress(Exception):
+                    closer.close()
+        self._client = None
+        self._jump_clients = []
+        self._proxy = None
 
     def _build_client(self) -> paramiko.SSHClient:
         client = paramiko.SSHClient()
@@ -763,7 +815,8 @@ class SessionServer:
             if KNOWN_HOSTS.exists():
                 with contextlib.suppress(OSError):
                     client.load_host_keys(str(KNOWN_HOSTS))
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507 - TOFU, stored in KNOWN_HOSTS
+        policy = paramiko.RejectPolicy() if self.strict_host_keys else paramiko.AutoAddPolicy()
+        client.set_missing_host_key_policy(policy)  # TOFU unless strict, stored in KNOWN_HOSTS
         return client
 
     def serve(self) -> None:
@@ -793,15 +846,15 @@ class SessionServer:
             with contextlib.suppress(Exception):
                 entry["closer"]()
         self._forwards.clear()
-        for closer in (self._chan, self._client, self._transcript, *self._jump_clients):
+        for closer in (self._chan, self._transcript):
             if closer is not None:
                 with contextlib.suppress(Exception):
                     closer.close()
         self._chan = None
-        self._client = None
         self._transcript = None
-        self._jump_clients = []
+        self._drop_connection()
         self._connected = False
+        self._reconnecting = False
         audit(self.id, "close")
         sock_path(self.id).unlink(missing_ok=True)
         state_path(self.id).unlink(missing_ok=True)
@@ -832,6 +885,10 @@ class SessionServer:
         while not self._stop.wait(5):
             with self._cond:
                 idle = time.time() - self._last_activity
+                attached = self._attached is not None
+            if attached:
+                self._touch()
+                continue
             if idle > self.ttl_seconds:
                 audit(self.id, "idle_timeout", idle_seconds=int(idle))
                 self.shutdown()
@@ -865,6 +922,13 @@ class SessionServer:
                 self._buf.extend(data)
                 if len(self._buf) > BUFFER_LIMIT:
                     del self._buf[: len(self._buf) - BUFFER_LIMIT]
+                if self._exec_capture is not None:
+                    self._exec_capture.extend(data)
+                    if len(self._exec_capture) > 2 * EXEC_CAPTURE_LIMIT:
+                        head = self._exec_capture[:EXEC_CAPTURE_HEAD]
+                        tail = self._exec_capture[-EXEC_CAPTURE_LIMIT:]
+                        self._exec_capture = bytearray(head + _EXEC_TRUNCATED_NOTE + tail)
+                        self._exec_capture_truncated = True
                 attached = self._attached
                 self._cond.notify_all()
             if self._transcript is not None:
@@ -907,17 +971,19 @@ class SessionServer:
                 time.sleep(0.02)
             with self._cond:
                 self._buf.clear()
+                self._exec_capture = bytearray()
+                self._exec_capture_truncated = False
             chan.sendall(pty_payload(command, nonce, STATE_COMMANDS.get(self._shell) if self._shell else None))
             deadline = time.time() + timeout
             while time.time() < deadline and not self._stop.is_set() and self._chan is chan:
                 self._touch()
                 with self._cond:
-                    parsed = parse_exec(self._buf.decode("utf-8", errors="replace"), nonce)
+                    parsed = parse_exec(self._capture_text(), nonce)
                     if parsed is None and not self._interrupt.is_set():
                         self._cond.wait(0.05)
                 if parsed is not None:
                     output, code = parsed
-                    buffer = self._buffer_text()
+                    buffer = self._capture_text()
                     cwd = parse_cwd(buffer, nonce)
                     if cwd:
                         self._cwd = cwd
@@ -926,19 +992,25 @@ class SessionServer:
                         if snapshot is None:
                             deadline = time.time() + 2
                             while time.time() < deadline:
-                                snapshot = parse_state(self._buffer_text(), nonce)
+                                snapshot = parse_state(self._capture_text(), nonce)
                                 if snapshot is not None:
                                     break
                                 with self._cond:
                                     self._cond.wait(0.02)
                         if snapshot:
                             self._shell_state = filter_state(snapshot)[:1_048_576] or self._shell_state
-                    audit(self.id, "exec", command=command[:200], exit_code=code)
-                    return {"ok": True, "output": clean_output(output), "exit_code": code}
+                    truncated = self._capture_truncated()
+                    audit(self.id, "exec", command=command[:200], exit_code=code, truncated=truncated)
+                    return {
+                        "ok": True,
+                        "output": clean_output(output),
+                        "exit_code": code,
+                        "truncated": truncated,
+                    }
                 if self._interrupt.is_set():
                     break
             if self._chan is not chan:
-                partial = clean_output(parse_partial(self._buffer_text(), nonce))
+                partial = clean_output(parse_partial(self._capture_text(), nonce))
                 audit(self.id, "exec", command=command[:200], exit_code=255, connection_lost=True)
                 return {
                     "ok": False,
@@ -951,12 +1023,12 @@ class SessionServer:
                 with contextlib.suppress(Exception):
                     chan.sendall(b"\x03")
             for _ in range(10):
-                parsed = parse_exec(self._buffer_text(), nonce)
+                parsed = parse_exec(self._capture_text(), nonce)
                 if parsed is not None:
                     break
                 with self._cond:
                     self._cond.wait(0.05)
-            partial = clean_output(parse_partial(self._buffer_text(), nonce))
+            partial = clean_output(parse_partial(self._capture_text(), nonce))
             code = 130 if interrupted else 124
             audit(self.id, "exec", command=command[:200], exit_code=code, interrupted=interrupted)
             return {
@@ -968,6 +1040,9 @@ class SessionServer:
                 "timed_out": not interrupted,
             }
         finally:
+            with self._cond:
+                self._exec_capture = None
+                self._exec_capture_truncated = False
             with contextlib.suppress(Exception):
                 chan.sendall(b"stty echo\n")
             self._exec_lock.release()
@@ -975,6 +1050,14 @@ class SessionServer:
     def _buffer_text(self) -> str:
         with self._cond:
             return self._buf.decode("utf-8", errors="replace")
+
+    def _capture_text(self) -> str:
+        with self._cond:
+            return (self._exec_capture or b"").decode("utf-8", errors="replace")
+
+    def _capture_truncated(self) -> bool:
+        with self._cond:
+            return self._exec_capture_truncated
 
     def write(self, data: str) -> dict:
         """Send raw input to the PTY shell."""
@@ -1023,10 +1106,11 @@ class SessionServer:
         return {"ok": True}
 
     # -- forwarding
-    def add_forward(self, direction: str, spec: str, forward_id: int | None = None) -> dict:
-        ready, error = self._ready()
-        if not ready:
-            return {"ok": False, "error": error}
+    def add_forward(self, direction: str, spec: str, forward_id: int | None = None, restoring: bool = False) -> dict:
+        if not restoring:
+            ready, error = self._ready()
+            if not ready:
+                return {"ok": False, "error": error}
         try:
             if direction == "dynamic":
                 bind, listen_port = parse_dynamic(spec)
@@ -1299,7 +1383,7 @@ class SessionServer:
             else:
                 response = {"ok": False, "error": f"unknown op: {op}"}
             conn.sendall(json.dumps(response).encode() + b"\n")
-        except (OSError, ValueError, KeyError) as exc:
+        except Exception as exc:  # noqa: BLE001 - keep the daemon alive on unexpected request errors
             with contextlib.suppress(OSError):
                 conn.sendall(json.dumps({"ok": False, "error": str(exc)}).encode() + b"\n")
         finally:

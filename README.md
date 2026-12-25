@@ -75,11 +75,12 @@ when exactly one session is live.
 | `--ttl` | `connect` | Idle timeout in minutes, default 30. |
 | `-n, --name` | `connect` | Friendly session name, usable with `-s`. |
 | `--insecure` | `connect` | Do not verify or record host keys. |
+| `--strict-host-keys` | `connect` | Reject unknown host keys instead of trusting them on first use. |
 | `--agent / --no-agent` | `connect` | Use ssh-agent keys, on by default. |
 | `-J, --jump` | `connect` | `[USER@]HOST[:PORT]`, repeatable for a chain. |
 | `--jump-password` | `connect` | Password for a jump host, repeatable in `-J` order. |
 | `--forward-agent` | `connect` | Forward the local ssh-agent to the remote side. |
-| `--reconnect` | `connect` | Reconnect attempts after a dropped connection, default 0. |
+| `--reconnect` | `connect` | Reconnect attempts after a dropped connection, default 0, `-1` retries forever. |
 | `--connect-timeout` | `connect` | SSH connect timeout in seconds, default 20. |
 | `--keepalive` | `connect` | SSH keepalive interval in seconds, default 30, 0 disables. |
 | `-s, --session` | most commands | Session id, name, or unique id prefix. |
@@ -120,19 +121,24 @@ curl --socks5-hostname 127.0.0.1:1080 http://internal.service/
 
 - One daemon process per session, under `~/.agent-pty/sessions/` (mode 0700).
   The daemon dies with its session.
-- `HOST` resolves through `~/.ssh/config` for HostName, User, Port and the first
-  IdentityFile.
+- `HOST` resolves through `~/.ssh/config` for HostName, User, Port, the first
+  IdentityFile, ProxyJump and ProxyCommand (`%h`, `%p`, `%r` tokens).
+  ProxyJump takes precedence when both are configured.
+- `connect` reuses an ssh config IdentityFile or `SSH_AUTH_SOCK` without asking
+  for a password. It prompts only when no key and no agent are available.
 - `exec` sends one compound command to the interactive shell and brackets it
   with control-byte markers, so prompts, echoed input and shell hooks stay out
   of the captured output. Since a PTY merges streams, stderr appears with
-  stdout. The remote exit code becomes agent-pty's exit code.
+  stdout. The remote exit code becomes agent-pty's exit code. Very large output
+  is truncated with a warning on stderr, keeping the end and the exit code.
 - `exec` and `shell` are mutually exclusive on one session: attaching while a
   command runs is refused, and vice versa.
 - `shell` is a real PTY. Window size is applied on attach and followed on every
   resize.
 - Host keys use trust on first use: keys come from `~/.ssh/known_hosts` and
   `~/.agent-pty/known_hosts`. A changed key fails the connection; remove the
-  stale entry there after a legitimate rotation. `--insecure` skips this.
+  stale entry there after a legitimate rotation. `--strict-host-keys` rejects
+  unknown keys, and `--insecure` skips checking and recording.
 - The full PTY stream is appended to `~/.agent-pty/sessions/<id>.out` and read
   by `logs`.
 - Every operation is appended to `~/.agent-pty/audit.jsonl`: timestamp,
@@ -142,15 +148,17 @@ curl --socks5-hostname 127.0.0.1:1080 http://internal.service/
   Chains of any length work, and each hop uses its own ssh config or SSH agent.
 - `--forward-agent` requests agent forwarding before the shell starts, so the
   remote shell gets `SSH_AUTH_SOCK`. It needs `SSH_AUTH_SOCK` locally.
-- `--reconnect N` retries a dropped connection with backoff. With a zsh or bash
-  login shell it also restores exported variables, aliases and functions, plus
-  the last working directory, and re-creates port forwards. Running processes
-  and history are not restored. Other shells get the directory and forwards.
+- `--reconnect N` retries a dropped connection with backoff; use `-1` to keep
+  retrying until closed. With a zsh or bash login shell it also restores
+  exported variables, aliases and functions, plus the last working directory,
+  and re-creates port forwards. Running processes and history are not restored.
+  Other shells get the directory and forwards.
 - Reconnect state is captured after each `exec`, which adds a small delay per
   command. Sessions without `--reconnect` skip the capture.
 - Each `--jump-password` applies to the matching `-J` hop; pass one per hop, or
   none to use ssh config keys or the agent.
-- The idle TTL closes abandoned sessions and their forwards.
+- The idle TTL closes abandoned sessions and their forwards. Attached shells are
+  not closed for being idle.
 - Remote `~` is expanded for `upload` and `download` targets.
 - `upload` creates missing remote parent directories and copies directories
   without needing `upload-dir`. Symlinked directories are skipped to avoid loops.
@@ -160,6 +168,8 @@ curl --socks5-hostname 127.0.0.1:1080 http://internal.service/
   forwards. `logs -f` stops when the session ends.
 - `exec` framing expects a POSIX shell (bash, zsh or sh).
 - `info` reports the detected shell and the size of the captured reconnect state.
+- State replay disables alias expansion while sourcing the restore script, so
+  user aliases cannot corrupt restored functions.
 
 ## Layout
 
